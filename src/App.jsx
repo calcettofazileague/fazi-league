@@ -17,6 +17,8 @@ const MAX_RESERVES = 3;
 const MAX_TOTAL = MAX_PLAYERS + MAX_RESERVES;
 const MATCH_HOUR = 19;
 const MATCH_MINUTE = 30;
+const NEW_WEEK_SUNDAY_HOUR = 12; // le liste della settimana dopo aprono domenica a quest'ora
+const CONFIRM_WINDOW_MIN = 60;  // il pulsante "Confermo" compare questi minuti prima della chiusura
 const TIME_STR = `${MATCH_HOUR}:${String(MATCH_MINUTE).padStart(2, "0")}`;
 
 // Rating (forza giocatore)
@@ -75,7 +77,7 @@ async function hashPin(pin, salt) {
 
 // Tipi di attività da controllare nel registro
 const SUSPECT_TYPES = ["signup_for", "remove_for", "identity", "admin_fail"];
-const LOG_ICONS = { signup: "➕", signup_for: "👥", remove: "➖", remove_for: "⚠️", identity: "📱", admin: "🔧", admin_fail: "🚫", profile: "🎖️" };
+const LOG_ICONS = { match: "🏁", confirm: "✅", signup: "➕", signup_for: "👥", remove: "➖", remove_for: "⚠️", identity: "📱", admin: "🔧", admin_fail: "🚫", profile: "🎖️" };
 
 // ═══════════════════════════════════════════════════════════
 //  DATE
@@ -85,11 +87,12 @@ const getActiveMonday = () => {
   const currentDay = now.getDay();
   const monday = new Date(now);
   monday.setHours(0, 0, 0, 0);
-  if (currentDay >= 1 && currentDay <= 5) {
-    monday.setDate(now.getDate() - (currentDay - 1));
+  // Lun–Sab e domenica mattina: settimana in corso. Da domenica alle 12: settimana dopo.
+  if (currentDay === 0 && now.getHours() >= NEW_WEEK_SUNDAY_HOUR) {
+    monday.setDate(now.getDate() + 1);
   } else {
-    const daysUntilMonday = currentDay === 0 ? 1 : 2;
-    monday.setDate(now.getDate() + daysUntilMonday);
+    const back = currentDay === 0 ? 6 : currentDay - 1;
+    monday.setDate(now.getDate() - back);
   }
   return monday;
 };
@@ -124,6 +127,10 @@ const formatDate = (date) => {
 };
 
 const isLocked = (dayKey) => new Date() >= getMatchDate(dayKey);
+const inConfirmWindow = (dayKey) => {
+  const lock = getMatchDate(dayKey).getTime(), now = Date.now();
+  return now >= lock - CONFIRM_WINDOW_MIN * 60000 && now < lock;
+};
 
 const dayLabel = (key) => MATCH_DAYS.find((d) => d.key === key)?.label || key;
 
@@ -770,6 +777,23 @@ export default function App() {
     }
   };
 
+  // Conferma presenza nell'ultima ora: la fa il giocatore (o chi l'ha iscritto, o l'admin)
+  const toggleConfirm = async (dayKey, name) => {
+    const mt = metaOf(dayKey, name);
+    const on = !mt?.ok;
+    try {
+      await update(ref(db, `signupMeta/${weekId}/${dayKey}/${statsKey(name)}`), {
+        ok: on ? Date.now() : null,
+        t: mt?.t || Date.now(),
+        ...(mt ? {} : { by: adminMode ? "admin" : me || name, dev: DEVICE_ID }),
+      });
+      showToast(on ? `${name}: presenza confermata ✅` : `${name}: conferma tolta`);
+      logEvent("confirm", `${name} ${on ? "conferma" : "toglie la conferma"} per ${dayLabel(dayKey)}${norm(name) !== myName ? ` (da ${adminMode ? "admin" : me || DEVICE_ID})` : ""}`);
+    } catch (err) {
+      showToast("Errore di connessione, riprova", "error");
+    }
+  };
+
   // Operazioni admin sulle liste (transazione su tutta la settimana: spostamenti atomici)
   const adminSignupOp = async (fn, getLabel) => {
     try {
@@ -886,6 +910,12 @@ export default function App() {
   };
 
   // ─── REGISTRA PARTITA ───
+  // Oltre all'admin, può registrare chi era tra i titolari del giorno, a partita iniziata, una volta sola.
+  const matchOf = (dayKey) => matchHistory.find((m) => m.weekId === weekId && m.day === dayKey) || null;
+  const iPlayed = (dayKey) => !!me && hasName(daySignups(dayKey).slice(0, MAX_PLAYERS), me);
+  const canPlayerRegister = (dayKey) => !adminMode && isLocked(dayKey) && iPlayed(dayKey) && !matchOf(dayKey);
+  const openPlayerRegister = (dayKey) => { setTab("teams"); setSelectedDay(dayKey); setEditingTeams(null); startMatchForm(dayKey); };
+
   const startMatchForm = (dayKey) => {
     const t = getDayTeams(dayKey);
     if (!t) return showToast("Servono almeno 2 giocatori", "error");
@@ -913,6 +943,37 @@ export default function App() {
     const teamB = present.filter(([, d]) => d.team === "B").map(([n]) => n);
     if (!teamA.length || !teamB.length) return showToast("Entrambe le squadre devono avere giocatori", "error");
     if (!hasName([...teamA, ...teamB], mvp)) return showToast("L'MVP deve essere tra i presenti", "error");
+    if (!adminMode) {
+      if (!canPlayerRegister(dayKey)) return showToast("Non puoi registrare questa partita", "error");
+      if (!(await uiConfirm(`Salvare ${dayLabel(dayKey)}: Squadra A ${scoreA} – ${scoreB} Squadra B, MVP ${mvp}?\n\nDopo il salvataggio solo l'admin può correggerla.`, { okLabel: "Salva", cancelLabel: "Indietro" }))) return;
+      setBusy(true);
+      try {
+        // ricontrollo sul database: qualcun altro potrebbe averla appena registrata
+        const fresh = (await get(ref(db, "matchHistory"))).val() || {};
+        const taken = Object.values(fresh).find((m) => m && m.weekId === weekId && m.day === dayKey);
+        if (taken) { setMatchForm(null); return showToast(`Già registrata da ${taken.by || "un altro giocatore"}: ${taken.scoreA}-${taken.scoreB}`, "error"); }
+        const winner = scoreA > scoreB ? "A" : scoreB > scoreA ? "B" : "draw";
+        const id = Date.now();
+        const match = {
+          id, date: getMatchDate(dayKey).toISOString(), weekId, day: dayKey,
+          scoreA, scoreB, winner, mvp, players: [...teamA, ...teamB], teamA, teamB, by: me, dev: DEVICE_ID,
+        };
+        const stats = clone(playerStats);
+        const changed = applyMatchToStats(stats, match, 1, { A: teamA, B: teamB });
+        const updates = { [`matchHistory/${id}`]: match };
+        changed.forEach((k) => (updates[`playerStats/${k}`] = stats[k]));
+        await update(ref(db), updates);
+        logEvent("match", `${me} ha registrato ${dayLabel(dayKey)}: ${scoreA}-${scoreB}, MVP ${mvp}`);
+        showToast("Partita registrata! Grazie 🙌");
+        setMatchForm(null);
+      } catch (err) {
+        console.error(err);
+        showToast(`Errore: ${err.message}`, "error");
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     const dup = matchHistory.find((m) => m.weekId === weekId && m.day === dayKey);
     if (dup && !(await uiConfirm(`Esiste già una partita registrata per ${dayLabel(dayKey)} (${dup.scoreA}-${dup.scoreB}). Registrarne un'altra?`))) return;
     const winner = scoreA > scoreB ? "A" : scoreB > scoreA ? "B" : "draw";
@@ -1179,7 +1240,9 @@ export default function App() {
     const tit = arr.slice(0, MAX_PLAYERS), ris = arr.slice(MAX_PLAYERS, MAX_TOTAL);
     const free = MAX_PLAYERS - tit.length;
     let txt = `⚽ *FAZI LEAGUE* — ${dayLabel(dayKey)} ${formatDate(weekDates[dayKey])} ore ${TIME_STR}\n\n`;
-    txt += tit.length ? tit.map((n, i) => `${i + 1}. ${n}`).join("\n") : "Ancora nessun iscritto";
+    const win = inConfirmWindow(dayKey);
+    txt += tit.length ? tit.map((n, i) => `${i + 1}. ${n}${win && metaOf(dayKey, n)?.ok ? " ✅" : ""}`).join("\n") : "Ancora nessun iscritto";
+    if (win && tit.length) txt += `\n\n⏰ Confermate la presenza nell'app entro le ${TIME_STR}!`;
     if (free > 0) txt += `\n\n🟢 Mancano ${free} giocator${free === 1 ? "e" : "i"}!`;
     else txt += `\n\n✅ Lista completa`;
     if (ris.length) txt += `\n🪑 Riserve: ${ris.join(", ")}`;
@@ -1418,11 +1481,16 @@ export default function App() {
               const locked = isLocked(day.key);
               const isFull = playersArr.length >= MAX_TOTAL;
               const nameIn = !adminMode && !!typedName && hasName(playersArr, typedName);
+              const confirmWin = inConfirmWindow(day.key);
+              const nConfirmed = titolari.filter((p) => metaOf(day.key, p)?.ok).length;
+              const playerReg = canPlayerRegister(day.key);
               const renderRow = (p, i, reserve) => {
                 const mine = norm(p) === myName;
                 const mt = metaOf(day.key, p);
                 const byOther = mt && mt.by && mt.by !== "admin" && norm(mt.by) !== norm(p);
                 const removable = adminMode || (!locked && canRemove(day.key, p));
+                const confirmed = !reserve && !!mt?.ok;
+                const canConfirm = !reserve && confirmWin && canRemove(day.key, p);
                 const canTouch = removable || (!locked && !me); // senza identità: tocca il tuo nome per farti riconoscere
                 return (
                   <div key={`${reserve ? "r" : "t"}${i}-${p}`}
@@ -1440,7 +1508,14 @@ export default function App() {
                     <span style={S.playerNameText}>
                       {p}{mine && <span style={{ color: "#4ade80", fontSize: 11, marginLeft: 6 }}>(tu)</span>}
                       {byOther && <span style={S.byTag}>da {mt.by}</span>}
+                      {confirmed && !canConfirm && <span style={S.okTag}>✅</span>}
                     </span>
+                    {canConfirm && (
+                      <button onClick={(e) => { e.stopPropagation(); toggleConfirm(day.key, p); }}
+                        style={{ ...S.confirmBtn, ...(confirmed ? S.confirmBtnOn : {}) }}>
+                        {confirmed ? "✅ CONFERMATO" : "CONFERMO"}
+                      </button>
+                    )}
                     {adminMode ? <span style={{ fontSize: 13, color: "#eab308" }}>⋯</span> : removable && <span style={S.removeX}>✕</span>}
                   </div>
                 );
@@ -1456,6 +1531,11 @@ export default function App() {
                       {titolari.length}/{MAX_PLAYERS}
                     </span>
                   </div>
+                  {confirmWin && (
+                    <div style={{ padding: "6px 16px", background: "rgba(22,163,74,0.1)", borderBottom: "1px solid rgba(22,163,74,0.25)" }}>
+                      <span style={{ fontSize: 12, color: "#4ade80", fontFamily: "'Oswald', sans-serif", letterSpacing: 1 }}>⏰ CONFERMA LA PRESENZA ENTRO LE {TIME_STR} · {nConfirmed}/{titolari.length} CONFERMATI</span>
+                    </div>
+                  )}
                   {locked && (
                     <div style={{ padding: "6px 16px", background: "rgba(220,38,38,0.1)", borderBottom: "1px solid rgba(220,38,38,0.2)" }}>
                       <span style={{ fontSize: 12, color: "#f87171", fontFamily: "'Oswald', sans-serif", letterSpacing: 1 }}>🔒 LISTA CHIUSA{adminMode ? " — admin può ancora modificare" : ""}</span>
@@ -1472,6 +1552,9 @@ export default function App() {
                     {playersArr.length === 0 && <p style={S.emptyMsg}>Nessun iscritto</p>}
                   </div>
                   <div style={{ display: "flex", gap: 8, margin: "8px 12px 12px" }}>
+                    {playerReg ? (
+                    <button onClick={() => openPlayerRegister(day.key)} style={{ ...S.signBtn, margin: 0, flex: 1 }}>✅ REGISTRA IL RISULTATO</button>
+                    ) : (
                     <button onClick={() => handleSignup(day.key)} disabled={isFull || (locked && !adminMode) || nameIn}
                       style={{
                         ...S.signBtn, margin: 0, flex: 1,
@@ -1484,6 +1567,7 @@ export default function App() {
                         : titolari.length >= MAX_PLAYERS ? (forFriend ? `${typedName} in riserva` : `RISERVA (${MAX_TOTAL - playersArr.length} posti)`)
                         : forFriend ? `ISCRIVI ${typedName}` : `MI ISCRIVO (${MAX_PLAYERS - titolari.length} posti)`}
                     </button>
+                    )}
                     <button onClick={() => shareDay(day.key)} style={S.shareBtn} title="Condividi su WhatsApp">📲</button>
                   </div>
                 </div>
@@ -1493,6 +1577,8 @@ export default function App() {
 
           <div style={S.footer}>
             <p style={S.footerText}>📋 <strong>Iscrizioni:</strong> chiusura ore {TIME_STR}. Max {MAX_PLAYERS} titolari + {MAX_RESERVES} riserve. Tocca il tuo nome per toglierti.</p>
+            <p style={S.footerSub}>✅ <strong>Conferma:</strong> nell'ultima ora prima della chiusura tocca CONFERMO accanto al tuo nome.</p>
+            <p style={S.footerSub}>🏁 <strong>Risultato:</strong> dopo la partita chi ha giocato può registrarlo (una volta sola). Liste della settimana dopo: domenica alle {NEW_WEEK_SUNDAY_HOUR}:00.</p>
             <p style={S.footerSub}>👥 <strong>Iscrivi un amico?</strong> Si può: in lista comparirà "da" e il tuo nome. Puoi togliere solo te stesso o chi hai iscritto tu.</p>
             <p style={S.footerSub}>⚖️ <strong>Squadre:</strong> calcolate sui risultati delle partite giocate — si prova ogni combinazione e si sceglie la più equilibrata.</p>
             <p style={S.footerSub}>🏆 <strong>Tier:</strong> ROOKIE (0-9) → VETERANO (10-49) → ELITE (50-99) → LEGGENDA (100+)</p>
@@ -1592,6 +1678,7 @@ export default function App() {
                     {adminMode && <button onClick={() => setEditingTeams({ day, A: [...A], B: [...B] })} style={S.actionBtn}>✏️ MODIFICA</button>}
                     {adminMode && dt.fixed && <button onClick={() => unfixTeams(day)} style={S.actionBtn}>🔓 AUTOMATICHE</button>}
                     {adminMode && <button onClick={() => startMatchForm(day)} style={{ ...S.actionBtn, ...S.actionPrimary }}>✅ REGISTRA PARTITA</button>}
+                    {canPlayerRegister(day) && <button onClick={() => startMatchForm(day)} style={{ ...S.actionBtn, ...S.actionPrimary }}>✅ REGISTRA RISULTATO</button>}
                   </div>
                 )}
               </div>
@@ -1602,6 +1689,7 @@ export default function App() {
             <div style={S.overlay}>
               <div style={S.modal}>
                 <h3 style={S.modalTitle}>Registra Partita — {dayLabel(matchForm.dayKey)}</h3>
+                {!adminMode && <p style={{ textAlign: "center", color: "#94a3b8", fontSize: 13, marginTop: -12, marginBottom: 16 }}>Controlla chi ha giocato e in che squadra, poi risultato e MVP.</p>}
                 <div style={S.scoreRow}>
                   <ScorePicker label="🟢 Squadra A" value={matchForm.scoreA} onChange={(v) => setMatchForm((p) => ({ ...p, scoreA: v }))} />
                   <span style={{ fontFamily: "'Oswald', sans-serif", fontSize: 24, color: "#64748b" }}>—</span>
@@ -1778,6 +1866,7 @@ export default function App() {
                   <span style={{ color: "#fde68a", opacity: m.winner === "A" ? 0.55 : 1 }}>Squadra B{m.winner === "B" && " 🏆"}</span>
                 </div>
                 {m.mvp && <div style={{ textAlign: "center", marginBottom: 12, fontSize: 14, color: "#eab308", fontFamily: "'Oswald', sans-serif" }}>⭐ MVP: {m.mvp}</div>}
+                {m.by && <div style={{ textAlign: "center", marginTop: -6, marginBottom: 12, fontSize: 11, color: "#64748b" }}>registrata da {m.by}</div>}
                 {tA.length > 0 && tB.length > 0 ? (
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, fontSize: 12 }}>
                     <div style={{ ...S.histTeam, borderLeft: "3px solid #16a34a" }}>{tA.join(", ")}</div>
@@ -2239,6 +2328,9 @@ const S = {
   histCard: { background: "rgba(255,255,255,0.04)", borderRadius: 14, border: "1px solid rgba(255,255,255,0.06)", padding: 16, marginBottom: 12 },
   histTeam: { background: "rgba(255,255,255,0.03)", borderRadius: 8, padding: "8px 10px", color: "#e2e8f0", lineHeight: 1.6 },
   cardDelete: { position: "absolute", top: 6, right: 6, background: "#dc2626", border: "none", color: "#fff", width: 24, height: 24, borderRadius: "50%", cursor: "pointer", fontSize: 13, fontWeight: "bold", zIndex: 10, display: "flex", alignItems: "center", justifyContent: "center" },
+  okTag: { marginLeft: 6, fontSize: 12 },
+  confirmBtn: { flexShrink: 0, padding: "5px 10px", fontSize: 11, fontFamily: "'Oswald', sans-serif", letterSpacing: 1, fontWeight: 600, borderRadius: 8, border: "1px solid rgba(74,222,128,0.5)", background: "rgba(22,163,74,0.15)", color: "#4ade80", cursor: "pointer" },
+  confirmBtnOn: { background: "#16a34a", color: "#fff", border: "1px solid #16a34a" },
   byTag: { marginLeft: 8, fontSize: 10, color: "#fcd34d", background: "rgba(245,158,11,0.12)", borderRadius: 4, padding: "1px 6px", fontWeight: 600, whiteSpace: "nowrap" },
   logRow: { display: "flex", gap: 8, alignItems: "baseline", padding: "8px 4px", borderBottom: "1px solid rgba(255,255,255,0.04)", fontSize: 13, flexWrap: "wrap" },
   resetBtn: { padding: "10px 24px", fontFamily: "'Oswald', sans-serif", fontSize: 13, fontWeight: 600, letterSpacing: 2, textTransform: "uppercase", border: "2px solid #eab308", borderRadius: 10, background: "transparent", color: "#eab308", cursor: "pointer" },
